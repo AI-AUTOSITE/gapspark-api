@@ -51,6 +51,31 @@ const REVIEW_BODY_CHARS = 300      // レビュー本文の切り詰め長（1B�
 const KNOWN_TITLES_IN_PROMPT = 20  // 「既知のペイン」として渡す件数（1Bは10）
 const MAX_OUTPUT_TOKENS = 1500     // 2〜4件のペインポイント分
 
+// ========================================
+// 絵文字の「片割れ」対策（2026-12-02）
+// ========================================
+// 絵文字などは、JavaScript の文字列の中では2つの部品（サロゲートペア）でできている。
+// substring(0, 300) のように部品の数で切ると、ちょうど切り口に絵文字があったとき
+// 前半の部品だけが残る（片割れ）。これを含んだまま Workers AI に送ると、向こうで
+// 「JSONとして正しくない」と弾かれる:
+//   AiError: 8006: Invalid data for body - reason must be valid JSON
+// 失敗した窓は次回も同じ50件を読み直すので、一度当たると何度やっても失敗し続ける
+// （2026-11 の Instacart・Temu・Facebook。絵文字の多い買い物系のレビュー）。
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g
+
+// max 単位以内で切る。切り口の直前が絵文字の前半なら、その1つ手前で切る。
+export function truncateText(text: string, max: number): string {
+  if (text.length <= max) return text
+  const last = text.charCodeAt(max - 1)
+  const splitsPair = last >= 0xD800 && last <= 0xDBFF
+  return text.slice(0, splitsPair ? max - 1 : max)
+}
+
+// どこから紛れ込んだ片割れでも \uFFFD に置き換える（送る直前の安全網）。
+export function stripLoneSurrogates(text: string): string {
+  return text.replace(LONE_SURROGATE, '\uFFFD')
+}
+
 export interface AppWithReviews {
   app_id: number
   app_name: string
@@ -222,7 +247,7 @@ export async function generatePainPoints(
         const batch = reviews.results.slice(i, i + REVIEWS_PER_CALL)
 
         const reviewText = batch.map((r, idx) =>
-          `[${idx + 1}] (${r.rating}★) ${r.title}: ${r.body.substring(0, REVIEW_BODY_CHARS)}`
+          `[${idx + 1}] (${r.rating}★) ${r.title}: ${truncateText(r.body, REVIEW_BODY_CHARS)}`
         ).join('\n')
 
         const allKnownTitles = [...existingTitles, ...allPainPoints.map(p => p.title)]
@@ -476,7 +501,7 @@ Rules:
 - Return between 2 and 4 pain points. If fewer than 2 recurring problems exist, return only those that do (an empty list is acceptable).
 - Output only the JSON object. No prose before or after it.`
 
-async function extractPainPointsWithLlama(
+export async function extractPainPointsWithLlama(
   ai: Ai,
   app: AppWithReviews,
   reviewText: string,
@@ -487,12 +512,14 @@ async function extractPainPointsWithLlama(
     ? `\nALREADY KNOWN (do not repeat):\n${known.map(t => `- ${t}`).join('\n')}\n`
     : ''
 
-  const userPrompt = `App: "${app.app_name}" (${app.category})
+  // 片割れが1文字でも入ると、その窓は毎回 8006 で落ちる（上の truncateText の説明）。
+  // アプリ名・既知タイトル・レビューのどこから来ても、ここで必ず消す。
+  const userPrompt = stripLoneSurrogates(`App: "${app.app_name}" (${app.category})
 ${knownBlock}
 Reviews:
 ${reviewText}
 
-Return the pain points as {"pain_points": [...]}.`
+Return the pain points as {"pain_points": [...]}.`)
 
   const messages = [
     { role: 'system', content: PAIN_POINT_SYSTEM_PROMPT },
@@ -622,9 +649,10 @@ export interface GenerationErrorSample {
 }
 
 // エラーを1行の文字列にする。Error なら「名前: メッセージ」、それ以外は String()。
+// 300 で切るときも、絵文字を割らない（片割れを D1 に送らない）。
 export function errorMessage(e: unknown): string {
-  if (e instanceof Error) return `${e.name}: ${e.message}`.slice(0, 300)
-  return String(e).slice(0, 300)
+  if (e instanceof Error) return stripLoneSurrogates(truncateText(`${e.name}: ${e.message}`, 300))
+  return stripLoneSurrogates(truncateText(String(e), 300))
 }
 
 const KEEP_ERROR_SAMPLES = 200       // generation_errors に残す件数
@@ -889,7 +917,21 @@ export function parseLlamaResponse(response: string): ExtractedPainPoint[] {
   // モデル側の一時的な不調で50件が1周ぶん飛ばされる。
   // 例外なら呼び出し側の retry（スキーマ無しで再試行）→ recordGenerationError に流れる。
   console.error('  Failed to parse model response:', cleaned.substring(0, 200))
-  throw new Error(`Unparseable model response: ${cleaned.substring(0, 80)}`)
+  throw new Error(unparseableMessage(cleaned))
+}
+
+// 【2026-12-02】読めなかった返答の「頭・お尻・長さ」を残す。
+// 2026-11 の失敗34件は、どれも頭は正常（{"pain_points": [{"title": "...）だった。
+// 頭だけでは、次のどちらか見分けられない:
+//   - 同じ語を繰り返して上限（MAX_OUTPUT_TOKENS）まで書き続けた → お尻が繰り返し、長さが最大近く
+//   - 中身のどこかが JSON として壊れている → お尻は ]} で閉じていて、長さはふつう
+// 頭は今までと同じ形にしておく（週報は先頭60文字で理由をまとめているため）。
+export function unparseableMessage(cleaned: string): string {
+  const HEAD = 60
+  const TAIL = 120
+  const head = cleaned.substring(0, HEAD)
+  const tail = cleaned.length > HEAD ? ` … ${cleaned.slice(Math.max(HEAD, cleaned.length - TAIL))}` : ''
+  return stripLoneSurrogates(`Unparseable model response: ${head}${tail} [len=${cleaned.length}]`)
 }
 
 // related_topics に紛れ込むメタラベル（トピックじゃない語）。パース時に除去する保険。

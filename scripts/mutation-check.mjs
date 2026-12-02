@@ -74,7 +74,7 @@ const MUTATIONS = [
   {
     file: 'src/cron/generate-pain-points.ts',
     label: 'parse: 読めない返答が [] に戻る',
-    before: 'throw new Error(`Unparseable model response: ${cleaned.substring(0, 80)}`)',
+    before: 'throw new Error(unparseableMessage(cleaned))',
     after:  'return []',
   },
   {
@@ -171,6 +171,31 @@ const MUTATIONS = [
     label: '生成: 失敗した窓の理由を記録しない',
     before: '      errorSamples.push({ appId: app.app_id, message: errorMessage(e) })',
     after:  '      void errorMessage',
+  },
+  {
+    // 2026-12-02: 絵文字の片割れで Workers AI に弾かれていた（8006）
+    file: 'src/cron/generate-pain-points.ts',
+    label: '生成: レビュー本文を絵文字の途中で切る形に戻る',
+    before: '${truncateText(r.body, REVIEW_BODY_CHARS)}',
+    after:  '${r.body.substring(0, REVIEW_BODY_CHARS)}',
+  },
+  {
+    file: 'src/cron/generate-pain-points.ts',
+    label: '生成: 切り口の絵文字を気にせず max で切る',
+    before: '  return text.slice(0, splitsPair ? max - 1 : max)',
+    after:  '  return text.slice(0, max)',
+  },
+  {
+    file: 'src/cron/generate-pain-points.ts',
+    label: '生成: 送る直前の安全網（片割れ → \uFFFD）を外す',
+    before: '  const userPrompt = stripLoneSurrogates(`App: "${app.app_name}"',
+    after:  '  const userPrompt = (`App: "${app.app_name}"',
+  },
+  {
+    file: 'src/cron/generate-pain-points.ts',
+    label: '生成: 読めない返答の記録が「頭80文字だけ」に戻る',
+    before: '  throw new Error(unparseableMessage(cleaned))',
+    after:  '  throw new Error(`Unparseable model response: ${cleaned.substring(0, 80)}`)',
   },
 ]
 
